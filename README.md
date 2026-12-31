@@ -69,6 +69,14 @@ merge is titled with ` (manual)` instead of ` (auto)`, and externals as
 `<crate> external` (PRs with neither releases nor externals keep their
 title). Approved merges do not count towards the rate limit.
 
+Drafts are not evaluated, but the bot reminds their authors to take them out
+of draft once all their checks passed, whether or not the PR is eligible. It
+posts up to three comments: 8 hours after the checks passed, 24 hours after
+the first reminder and 48 hours after the second one. A push starts over, once
+the new checks pass. Vetoed PRs get no reminders, and converting a PR to draft
+restarts the current wait. Reminders are not logged in the log issue; in
+`dry-run` mode, those due only show in the summary of the run.
+
 `automerge-bot.py --review <PR>` prints instead what the bot would decide now
 for one PR (as if out of draft), touching nothing. `diff-release.sh` runs it
 after the diffs of each PR, so that the diff and the verdict are seen
