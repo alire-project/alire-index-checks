@@ -54,6 +54,7 @@ class FakeData:
         default_factory=lambda: [(UBUNTU, "built hello=2.1.0")])
     started: datetime | None = NOW - timedelta(hours=2)
     changed: datetime | None = None
+    drafted: datetime | None = None
     approved: tuple[str, datetime] | None = None
     recent: int = 0
     asked: list = field(default_factory=list)
@@ -81,6 +82,9 @@ class FakeData:
 
     def changed_at(self):
         return self.changed
+
+    def drafted_at(self):
+        return self.drafted
 
     def approval(self):
         return self.approved
@@ -898,6 +902,130 @@ class TestEffects(unittest.TestCase):
         bot.Bot(gh, "on", self.BOT, 99).apply(
             pr(labels=[bot.PENDING_LABEL]), pending)
         self.assertEqual(gh.requests, [])
+
+
+class TestReminders(unittest.TestCase):
+
+    BOT = TestEffects.BOT
+    COMMENTS = "/repos/{repo}/issues/7/comments"
+
+    def data(self, hours, *more, **values):
+        """FakeData with checks that passed `hours` ago, the last one"""
+        return FakeData(check_list=[
+            bot.CheckRun(1, UBUNTU, "completed", "success",
+                         NOW - timedelta(hours=hours + 1)),
+            bot.CheckRun(2, "check / Author", "completed", "skipped",
+                         NOW - timedelta(hours=hours)), *more], **values)
+
+    def due(self, data, *sent, labels=()):
+        """Whether a reminder is due, with others sent hours ago"""
+        return bot.reminder_due(
+            pr(draft=True, labels=list(labels)), data,
+            [NOW - timedelta(hours=hours) for hours in sent], NOW)
+
+    def reminder(self, hours, sha="abc123", login=TestEffects.BOT):
+        sent = NOW - timedelta(hours=hours)
+        return {**comment(login, bot.reminder_comment(
+            pr(head_sha=sha), sent, sent)), "created_at": sent.isoformat()}
+
+    def remind(self, data, *comments, mode="on"):
+        gh = FakeGitHub(list(comments))
+        note = bot.Bot(gh, mode, self.BOT, 99).remind(pr(draft=True), data,
+                                                      NOW)
+        return note, gh.requests
+
+    def test_waits(self):
+        self.assertIsNone(self.due(self.data(7.9)))
+        self.assertEqual(self.due(self.data(8)), NOW - timedelta(hours=8))
+        self.assertIsNone(self.due(self.data(31.9), 23.9))
+        self.assertTrue(self.due(self.data(32), 24))
+        self.assertIsNone(self.due(self.data(79.9), 71.9, 47.9))
+        self.assertTrue(self.due(self.data(80), 72, 48))
+        self.assertIsNone(self.due(self.data(1000), 900, 800, 700))
+
+    def test_old_draft_is_not_reminded_at_once_again(self):
+        self.assertTrue(self.due(self.data(1000)))
+        self.assertIsNone(self.due(self.data(1000), 1))
+        self.assertTrue(self.due(self.data(1000), 24))
+
+    def test_only_when_all_checks_passed(self):
+        for check in [
+                bot.CheckRun(3, "a", "completed", "failure",
+                             NOW - timedelta(hours=100)),
+                bot.CheckRun(3, "a", "in_progress", None),
+                bot.CheckRun(0, "workflows (suite 9)", "queued", None)]:
+            self.assertIsNone(self.due(self.data(100, check)))
+        self.assertIsNone(self.due(FakeData(check_list=[])))
+
+    def test_not_when_vetoed(self):
+        self.assertIsNone(self.due(self.data(100), labels=[bot.VETO_LABEL]))
+        self.assertIsNone(self.due(self.data(100, review_list=[
+            bot.Review("alice", "MEMBER", "CHANGES_REQUESTED")])))
+
+    def test_waits_since_converted_to_draft(self):
+        self.assertIsNone(self.due(self.data(
+            100, drafted=NOW - timedelta(hours=7))))
+        # Still says when the checks passed
+        self.assertEqual(self.due(self.data(
+            100, drafted=NOW - timedelta(hours=8))),
+            NOW - timedelta(hours=100))
+
+    def test_posts_new_comment(self):
+        note, requests = self.remind(self.data(32), self.reminder(24))
+        self.assertEqual(note, "reminder 2 of 3 posted")
+        self.assertEqual(requests, [("POST", self.COMMENTS, {"body": (
+            "<!-- automerge-reminder sha=abc123 -->\n"
+            "This PR passed its checks 1d 8h ago. Please take it out of "
+            "draft mode when it is ready for merging.\n")})])
+
+    def test_dry_run_posts_nothing(self):
+        self.assertEqual(self.remind(self.data(8), mode="dry-run"),
+                         ("reminder 1 of 3 due", []))
+
+    def test_not_due_posts_nothing(self):
+        self.assertEqual(self.remind(self.data(9), self.reminder(1)),
+                         (None, []))
+
+    def test_other_heads_and_accounts_do_not_count(self):
+        note, _ = self.remind(
+            self.data(8), self.reminder(1, sha="def456"),
+            self.reminder(1, login="mallory"),
+            {**comment(self.BOT, "unrelated"),
+             "created_at": NOW.isoformat()})
+        self.assertEqual(note, "reminder 1 of 3 posted")
+
+    def test_reminders_are_not_overwritten(self):
+        gh = FakeGitHub([self.reminder(1)])
+        bot.Bot(gh, "on", self.BOT, 99).comment(pr(), "decision")
+        self.assertEqual(gh.requests,
+                         [("POST", self.COMMENTS, {"body": "decision"})])
+
+    def test_live_times(self):
+        gh = FakeGitHub(listings={
+            "/check-runs": [{**TestLiveChecks.RUN,
+                             "completed_at": "2026-10-28T10:00:00Z"}],
+            "/check-suites": [],
+            "/timeline": [{"event": "convert_to_draft",
+                           "created_at": "2026-10-28T09:00:00Z"},
+                          {"event": "reopened",
+                           "created_at": "2026-10-28T11:00:00Z"}]})
+        data = bot.LivePRData(gh, "", pr(), {})
+        self.assertEqual(data.checks()[0].completed_at,
+                         NOW - timedelta(hours=2))
+        self.assertEqual(data.drafted_at(), NOW - timedelta(hours=3))
+        self.assertEqual(data.changed_at(), NOW - timedelta(hours=1))
+
+    def test_process_reminds_only_drafts(self):
+        gh = FakeGitHub()
+        rows, errors = bot.process(
+            [{**pr_listing(1), "draft": True}, pr_listing(2)],
+            lambda pr, merged: self.data(8, problem="conflicts"),
+            bot.Bot(gh, "on", self.BOT, 99), lambda: None, NOW)
+        self.assertEqual([row[3] for row in rows],
+                         ["draft; reminder 1 of 3 posted", "conflicts"])
+        self.assertEqual(errors, 0)
+        self.assertEqual([path for _, path, _ in gh.requests],
+                         ["/repos/{repo}/issues/1/comments"])
 
 
 def issue(number, title, login=TestEffects.BOT, pull=False):

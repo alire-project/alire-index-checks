@@ -27,6 +27,9 @@ change, is merged without being eligible, built or within the rate limit (as
 if merged by hand), once no maintainer vetoed it, all its checks passed and
 it cooled off for COOLING_OFF since the approval.
 
+Drafts whose checks passed also get a few reminders to take them out of draft,
+after each of REMINDER_WAITS, starting over when their head changes.
+
 Nothing from the PR is executed: its head is fetched into a bare repository
 and merged there with the current tip of the base branch (`git merge-tree`,
 as GitHub only updates its own merge commits from time to time), and only
@@ -37,8 +40,9 @@ reviewed by a maintainer at the same head.
 Modes:
     dry-run  Decide and log, without touching any PR. As nothing is merged,
              the rate limit always counts zero previous releases.
-    on       Also label and comment on PRs, and merge them. PRs skipped after
-             having been found eligible lose their pending label.
+    on       Also label and comment on PRs (including the reminders on
+             drafts), and merge them. PRs skipped after having been found
+             eligible lose their pending label.
 
 In both modes, changes in decisions are logged as comments in a log issue,
 marked as "Dry run" or "Live" entries. There is one log issue per period
@@ -97,6 +101,12 @@ MAX_RELEASES_PER_DAY = 10
 RATE_WINDOW = timedelta(days=1)
 RATE_WINDOW_TEXT = "the last 24 hours"
 
+# Waits before each reminder to take a PR whose checks passed out of draft: the
+# first one since they passed, the others since the previous reminder. No more
+# are sent after the last one.
+REMINDER_WAITS = [timedelta(hours=8), timedelta(hours=24),
+                  timedelta(hours=48)]
+
 # Labels. The veto and approved ones are set by maintainers, the others by
 # the bot, which keeps on each PR the one for its decision (none for skipped
 # PRs).
@@ -151,6 +161,10 @@ MARKER_RE = re.compile(
     r"<!-- automerge pr=(?P<pr>\d+) sha=(?P<sha>\w+) action=(?P<action>\w+)"
     r"(?: mode=(?P<mode>[\w-]+))? -->")
 
+# Hidden marker in reminders, identifying the head they are about. They must
+# not match MARKER_RE, as the comment with the decision is updated in place.
+REMINDER_RE = re.compile(r"<!-- automerge-reminder sha=(?P<sha>\w+) -->")
+
 # Log issues, one per period, titled LOG_TITLE and the period
 LOG_TITLE = "Auto-merge log"
 PERIODS = {"year": "%Y", "month": "%Y-%m", "week": "%G-W%V",
@@ -189,6 +203,7 @@ class CheckRun:
     status: str
     """queued, in_progress or completed"""
     conclusion: str | None
+    completed_at: datetime | None = None
 
 
 @dataclass
@@ -229,6 +244,10 @@ class PRData(Protocol):
         """When the PR last left draft (as `alr publish` opens drafts), was
         reopened, retargeted from another base branch, or had its head
         force-pushed, if ever"""
+
+    def drafted_at(self) -> datetime | None:
+        """When the PR was last converted to draft, if ever (not when opened
+        as such)"""
 
     def approval(self) -> tuple[str, datetime] | None:
         """Who last applied APPROVED_LABEL, and when, if they have write
@@ -399,6 +418,40 @@ def approval_of(pr: PullRequest, data: PRData
     return approved, []
 
 
+def checks_state(checks: list[CheckRun]) -> tuple[list[CheckRun], bool]:
+    """Return the failed checks, and whether there are checks still to
+    complete (or to start, if there are none)."""
+    failed = [check for check in checks
+              if check.status == "completed"
+              and check.conclusion not in PASSING]
+    running = (not checks
+               or any(check.status != "completed" for check in checks))
+    return failed, running
+
+
+def reminder_due(pr: PullRequest, data: PRData, sent: list[datetime],
+                 now: datetime) -> datetime | None:
+    """Return when the checks of a draft passed, if it is time to remind its
+    author to take it out of draft, given when the previous reminders for its
+    current head were `sent`. A PR converted to draft gets the whole wait
+    since then, and a vetoed one gets none."""
+    if len(sent) >= len(REMINDER_WAITS):
+        return None
+    checks = data.checks()
+    failed, running = checks_state(checks)
+    if failed or running:
+        return None
+    passed = max((check.completed_at for check in checks
+                  if check.completed_at), default=None)
+    if not passed:
+        return None
+    since = max(time for time in (passed, data.drafted_at(), *sent) if time)
+    if (now < since + REMINDER_WAITS[len(sent)]
+            or veto_reasons(pr.labels, data.reviews())):
+        return None
+    return passed
+
+
 def decide(pr: PullRequest, data: PRData, now: datetime) -> Decision:
     """Decide what to do with `pr` at time `now`."""
     if pr.draft:
@@ -414,11 +467,7 @@ def decide(pr: PullRequest, data: PRData, now: datetime) -> Decision:
     problems = veto_reasons(pr.labels, data.reviews()) + problems
 
     checks = data.checks()
-    failed = [check for check in checks
-              if check.status == "completed"
-              and check.conclusion not in PASSING]
-    running = (not checks
-               or any(check.status != "completed" for check in checks))
+    failed, running = checks_state(checks)
     waiting = [WAITING] if running else []
     details: dict[str, list[str]] = {}
     unfinished = [compact(check.name) for check in checks
@@ -646,6 +695,14 @@ def pr_comment(pr: PullRequest, decision: Decision) -> str:
     return f"{marker(pr, decision)}\n{text}\n\n{describe(decision)}\n"
 
 
+def reminder_comment(pr: PullRequest, passed: datetime,
+                     now: datetime) -> str:
+    """Return a reminder for a draft whose checks passed at `passed`."""
+    return (f"<!-- automerge-reminder sha={pr.head_sha} -->\n"
+            f"This PR passed its checks {duration(now - passed)} ago. Please "
+            f"take it out of draft mode when it is ready for merging.\n")
+
+
 def login(item: dict[str, Any]) -> str | None:
     """Return the login of the author of a comment or review, or None for
     deleted accounts (the API gives them no user)."""
@@ -830,7 +887,9 @@ class LivePRData:
                 != self.ignored_suite]
             self._checks = [
                 CheckRun(run["id"], run["name"], run["status"],
-                         run["conclusion"])
+                         run["conclusion"],
+                         datetime.fromisoformat(run["completed_at"])
+                         if run.get("completed_at") else None)
                 for run in runs]
             # Workflows create check runs only once their jobs start, so a
             # workflow still queued shows only as an unfinished suite, and
@@ -869,13 +928,18 @@ class LivePRData:
                 f"/repos/{{repo}}/issues/{self.pr.number}/timeline")
         return self._timeline
 
-    def changed_at(self) -> datetime | None:
+    def last_event(self, *names: str) -> datetime | None:
+        """Return when the last event with any of the names happened."""
         times = [datetime.fromisoformat(event["created_at"])
-                 for event in self.timeline()
-                 if event.get("event") in ("ready_for_review", "reopened",
-                                           "base_ref_changed",
-                                           "head_ref_force_pushed")]
+                 for event in self.timeline() if event.get("event") in names]
         return max(times, default=None)
+
+    def changed_at(self) -> datetime | None:
+        return self.last_event("ready_for_review", "reopened",
+                               "base_ref_changed", "head_ref_force_pushed")
+
+    def drafted_at(self) -> datetime | None:
+        return self.last_event("convert_to_draft")
 
     def approval(self) -> tuple[str, datetime] | None:
         labeled = [event for event in self.timeline()
@@ -1041,6 +1105,26 @@ class Bot:
             self.post("POST", f"/repos/{{repo}}/issues/{pr.number}/comments",
                       body)
 
+    def remind(self, pr: PullRequest, data: PRData,
+               now: datetime) -> str | None:
+        """Remind the author of a draft to take it out of draft, if due (on
+        mode). It is always a new comment, as edits notify nobody. Return a
+        note about it for the summary, if due (both modes)."""
+        sent = [datetime.fromisoformat(comment["created_at"])
+                for comment in self.gh.get_all(
+                    f"/repos/{{repo}}/issues/{pr.number}/comments")
+                if login(comment) == self.bot_login
+                and (match := REMINDER_RE.search(comment["body"]))
+                and match["sha"] == pr.head_sha]
+        passed = reminder_due(pr, data, sent, now)
+        if not passed:
+            return None
+        if self.mode == "on":
+            self.post("POST", f"/repos/{{repo}}/issues/{pr.number}/comments",
+                      reminder_comment(pr, passed, now))
+        return (f"reminder {len(sent) + 1} of {len(REMINDER_WAITS)} "
+                f"{'posted' if self.mode == 'on' else 'due'}")
+
     def merge(self, pr: PullRequest, decision: Decision) -> None:
         """Merge the evaluated head of a PR: GitHub refuses it if the PR
         changed since, and enforces the required checks. Must precede
@@ -1124,7 +1208,8 @@ def process(prs: list[dict[str, Any]],
             continue
         try:
             pr = pull_request(data)
-            decision = decide(pr, pr_data(pr, merged_in_run), now)
+            facts = pr_data(pr, merged_in_run)
+            decision = decide(pr, facts, now)
             if decision.action == MERGE and bot.mode == "on":
                 bot.merge(pr, decision)
                 # Recorded before anything else can fail: the rate limit must
@@ -1145,6 +1230,9 @@ def process(prs: list[dict[str, Any]],
                     stale_base = False
             else:
                 bot.apply(pr, decision)
+                note = bot.remind(pr, facts, now) if pr.draft else None
+                if note:
+                    decision.reasons.append(note)
             rows.append((number, author, decision.action,
                          "; ".join(decision.reasons), milestones(decision)))
         except WrongIdentity:
