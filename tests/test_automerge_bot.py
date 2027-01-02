@@ -7,7 +7,9 @@ Run with: python -m unittest discover -s tests -p 'test_*.py'
 
 import importlib.util
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from dataclasses import dataclass, field
@@ -57,6 +59,7 @@ class FakeData:
     drafted: datetime | None = None
     approved: tuple[str, datetime] | None = None
     recent: int = 0
+    unpublished: tuple[str, ...] = ()
     asked: list = field(default_factory=list)
 
     def merge_problem(self):
@@ -66,6 +69,9 @@ class FakeData:
     def eligibility(self):
         self.asked.append("eligibility")
         return self.result
+
+    def published_before(self, crate):
+        return crate not in self.unpublished
 
     def reviews(self):
         return self.review_list
@@ -481,6 +487,50 @@ class TestApproval(unittest.TestCase):
             approved_by="alice")
         self.assertEqual(bot.commit_title(pr(title="Fix typo"), decision),
                          "Fix typo (manual) (#7)")
+
+
+class TestAccountReasons(unittest.TestCase):
+
+    REASON = ("hello: bob is a maintainer, but this GitHub account (ID 5) has "
+              "not published the crate before, so a maintainer of the index "
+              "must confirm its identity")
+
+    def data(self, **values):
+        result = eligible(("hello", "2.1.0"))
+        result.by_login = ["hello"]
+        return FakeData(result=result, **values)
+
+    def test_known_account_is_merged(self):
+        self.assertEqual(bot.decide(pr(author_id=5), self.data(), NOW).action,
+                         bot.MERGE)
+
+    def test_unknown_account_needs_manual_review(self):
+        data = self.data(unpublished=("hello",))
+        decision = bot.decide(pr(author_id=5), data, NOW)
+        self.assertEqual(decision.action, bot.MANUAL)
+        self.assertEqual(decision.reasons, [self.REASON, BUILT])
+
+    def test_unknown_account_cannot_withdraw(self):
+        data = self.data(unpublished=("hello",))
+        data.result.kind = WITHDRAWALS
+        data.result.withdrawn = list(data.result.releases)
+        self.assertEqual(bot.decide(pr(author_id=5), data, NOW).action,
+                         bot.MANUAL)
+
+    def test_given_along_other_reasons(self):
+        data = self.data(unpublished=("hello",))
+        data.result.eligible = False
+        data.result.reasons = ["hello: `actions` differs"]
+        self.assertEqual(bot.decide(pr(author_id=5), data, NOW).reasons,
+                         ["hello: `actions` differs", self.REASON, BUILT])
+
+    def test_approval_overrides_it(self):
+        data = self.data(unpublished=("hello",),
+                         approved=("alice", NOW - bot.COOLING_OFF))
+        decision = bot.decide(pr(author_id=5, labels=[APPROVED]), data, NOW)
+        self.assertEqual(decision.action, bot.MERGE)
+        self.assertEqual(decision.details[decision.reasons[0]],
+                         [self.REASON])
 
 
 class TestDuration(unittest.TestCase):
@@ -1172,6 +1222,152 @@ class TestLiveApproval(unittest.TestCase):
         self.assertIsNone(self.approval(events, {}))
         self.assertIsNone(self.approval(events, {"mallory": "read"}))
         self.assertIsNone(self.approval([], {}))
+
+
+class PullsGitHub(FakeGitHub):
+    """Answers requests for the given PRs by number"""
+
+    def __init__(self, pulls):
+        super().__init__()
+        self.pulls = pulls
+
+    def request(self, method, path, body=None, params=None):
+        self.requests.append((method, path, body))
+        number = int(path.split("/")[-1])
+        if number not in self.pulls:
+            raise bot.HTTPError(404, "not found")
+        return self.pulls[number]
+
+
+class TestPublishedBefore(unittest.TestCase):
+    """PRs evaluated in a bare repository, as in bot runs, or in a checkout of
+    their merge commit, as in reviews."""
+
+    BOB = 5000
+    OTHER = 12  # An account older than bob's, with his former login
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.repo = directory.name
+        self.git("init", "-q", "-b", "main")
+        self.pulls = {}
+        self.add("hello", "1.0.0", "hello 1.0.0 (#1)", self.BOB)
+        self.add("world", "1.0.0", "world 1.0.0 (#2)", self.OTHER)
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-C", self.repo, "-c", "user.name=t",
+             "-c", "user.email=t@example.com", *args],
+            check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, crate, version, text="", logins='"bob"'):
+        path = os.path.join(self.repo, "index", crate[:2], crate)
+        os.makedirs(path, exist_ok=True)
+        with open(os.path.join(path, f"{crate}-{version}.toml"), "w") as f:
+            f.write(f'name = "{crate}"\nversion = "{version}"\n'
+                    f'maintainers-logins = [{logins}]\n{text}'
+                    f'[origin]\nurl = "git+https://github.com/bob/{crate}"\n'
+                    f'commit = "0123"\n')
+
+    def commit(self, title):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", title)
+        return self.git("rev-parse", "HEAD")
+
+    def merged(self, commit, title, account, **values):
+        """Record the PR, numbered as in `title`, merged as `commit`"""
+        number = int(title.rpartition("#")[2].rstrip(")"))
+        self.pulls[number] = {
+            "merge_commit_sha": commit, "merged_at": "2026-10-28T10:00:00Z",
+            "user": {"login": "any", "id": account} if account else None,
+            **values}
+
+    def add(self, crate, version, title, account, **values):
+        self.write(crate, version)
+        self.merged(self.commit(title), title, account, **values)
+
+    def reasons(self, account, crate="hello", version="9.0.0"):
+        """Return the account reasons for a PR by `account`, with login bob,
+        which must be the same in a bot run and in a review"""
+        self.git("checkout", "-q", "-b", "pr")
+        self.write(crate, version)
+        self.commit("whatever (#1)")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "pr")
+
+        submitted = pr(author_id=account)
+        with tempfile.TemporaryDirectory() as bare:
+            subprocess.run(["git", "clone", "-q", "--bare", self.repo, bare],
+                           check=True)
+            bot.git(bare, "update-ref", bot.BASE_REF, "main~1")
+            live = bot.LivePRData(PullsGitHub(self.pulls), bare, submitted,
+                                  {})
+            in_run = bot.account_reasons(submitted, live, live.eligibility())
+        with bot.contextlib.chdir(self.repo):
+            checkout = bot.CheckoutPRData(PullsGitHub(self.pulls), "",
+                                          submitted, {})
+            in_review = bot.account_reasons(submitted, checkout,
+                                            checkout.eligibility())
+        self.assertEqual(in_run, in_review)
+        return in_run
+
+    def test_same_account(self):
+        self.assertEqual(self.reasons(self.BOB), [])
+
+    def test_same_account_that_changed_login(self):
+        # As the account is not compared by login, only the manifests are
+        self.pulls[1]["user"]["login"] = "robert"
+        self.assertEqual(self.reasons(self.BOB), [])
+
+    def test_other_account_with_the_same_login(self):
+        self.assertEqual(len(self.reasons(self.OTHER)), 1)
+
+    def test_older_releases_count(self):
+        self.add("hello", "2.0.0", "hello 2.0.0 (auto) (#3)", self.OTHER)
+        self.assertEqual(self.reasons(self.BOB), [])
+
+    def test_known_since_first_merged(self):
+        self.add("hello", "2.0.0", "hello 2.0.0 (manual) (#3)", self.OTHER)
+        self.assertEqual(self.reasons(self.OTHER), [])
+
+    def test_only_added_releases_count(self):
+        self.write("hello", "1.0.0", text='website = "https://x.org"\n')
+        title = "hello 1.0.0 metadata (#3)"
+        self.merged(self.commit(title), title, self.OTHER)
+        self.add("hello", "external", "hello external (#4)", self.OTHER)
+        self.assertEqual(len(self.reasons(self.OTHER)), 1)
+
+    def test_only_the_last_number_counts(self):
+        self.add("hello", "2.0.0", "fix (#3) (#4)", self.BOB)
+        self.merged(self.git("rev-parse", "HEAD"), "(#3)", self.OTHER)
+        self.assertEqual(len(self.reasons(self.OTHER)), 1)
+
+    def test_number_of_other_repository(self):
+        self.add("hello", "2.0.0", "hello 2.0.0 (#3)", self.OTHER,
+                 merge_commit_sha="fedc")
+        self.assertEqual(len(self.reasons(self.OTHER)), 1)
+
+    def test_unmerged_missing_and_unnumbered(self):
+        self.add("hello", "2.0.0", "hello 2.0.0 (#3)", self.OTHER,
+                 merged_at=None)
+        self.write("hello", "2.1.0")
+        self.commit("hello 2.1.0 (#404)")
+        self.write("hello", "2.2.0")
+        self.commit("hello 2.2.0")
+        self.assertEqual(len(self.reasons(self.OTHER)), 1)
+
+    def test_deleted_accounts_match_nobody(self):
+        self.add("hello", "2.0.0", "hello 2.0.0 (#3)", None)
+        self.assertEqual(len(self.reasons(None)), 1)
+
+    def test_first_release_has_its_own_reason(self):
+        self.assertEqual(self.reasons(self.OTHER, crate="newcrate"), [])
+
+    def test_ids_come_from_the_listing(self):
+        listing = pr_listing(3)
+        listing["user"]["id"] = self.BOB
+        self.assertEqual(bot.pull_request(listing).author_id, self.BOB)
 
 
 class TestLiveChecks(unittest.TestCase):

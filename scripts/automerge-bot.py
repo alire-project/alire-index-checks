@@ -17,9 +17,10 @@ decides, for every open PR to the base branch, whether to:
 - wait for an eligible or approved PR to cool off (cooling);
 - merge it.
 
-A PR is merged when it is eligible (automerge.py), no maintainer vetoed it,
-all its checks passed, each new release was built (or fetched) on at least
-one platform, it has cooled off for COOLING_OFF since it last changed (except
+A PR is merged when it is eligible (automerge.py), its author published each
+crate before with the same GitHub account, no maintainer vetoed it, all its
+checks passed, each new release was built (or fetched) on at least one
+platform, it has cooled off for COOLING_OFF since it last changed (except
 withdrawals), and its author stays within MAX_RELEASES_PER_DAY.
 
 A PR that a maintainer approved, by applying APPROVED_LABEL after its last
@@ -86,7 +87,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
 
 from automerge import RELEASES, WITHDRAWALS, Eligibility, evaluate
-from common import EXTERNAL, MANIFEST_RE
+from common import BASE, EXTERNAL, MANIFEST_RE
 
 # Time between the last change to an eligible PR (see decide()) and its
 # merge, during which maintainers can veto it. Withdrawals are merged without
@@ -175,6 +176,11 @@ API = "https://api.github.com"
 # Base branch in the bare repository where PRs are merged
 BASE_REF = "refs/heads/base"
 
+# PR number that GitHub, and commit_title(), add at the end of the title of
+# squashed commits. Only the last one counts, as the rest of the title may come
+# from the PR.
+SQUASHED_RE = re.compile(r"\(#(?P<pr>\d+)\)$")
+
 
 @dataclass
 class PullRequest:
@@ -185,6 +191,9 @@ class PullRequest:
     draft: bool
     labels: list[str]
     created_at: datetime
+    author_id: int | None = None
+    """Numeric ID of the author's account, which unlike its login never
+    changes nor is reused (None for deleted accounts)"""
 
 
 @dataclass
@@ -228,6 +237,10 @@ class PRData(Protocol):
         called before eligibility(), which evaluates that merge."""
 
     def eligibility(self) -> Eligibility: ...
+
+    def published_before(self, crate: str) -> bool:
+        """Whether the account of the PR author, by its ID, opened the PR of
+        some release of `crate` in the base branch"""
 
     def reviews(self) -> list[Review]: ...
 
@@ -389,6 +402,22 @@ def veto_reasons(labels: list[str], reviews: list[Review]) -> list[str]:
     return vetoes
 
 
+def account_reasons(pr: PullRequest, data: PRData,
+                    eligibility: Eligibility) -> list[str]:
+    """Return a reason for a manual review per crate that lists the login of
+    the PR author as a maintainer, but that their account never published.
+
+    Manifests identify maintainers by login, and GitHub lets anyone take the
+    former login of a renamed or deleted account, also by renaming an old
+    account. The ID of the account cannot be taken. Once a maintainer merges
+    a release by the account, it is known for that crate."""
+    return [f"{crate}: {pr.author} is a maintainer, but this GitHub account "
+            f"(ID {pr.author_id}) has not published the crate before, so a "
+            f"maintainer of the index must confirm its identity"
+            for crate in eligibility.by_login
+            if not data.published_before(crate)]
+
+
 def last_change(pr: PullRequest, data: PRData) -> datetime:
     """Return when a PR last changed, from which cooling off starts so that
     maintainers see it for the whole period: when checks first ran on its
@@ -463,6 +492,8 @@ def decide(pr: PullRequest, data: PRData, now: datetime) -> Decision:
 
     # Every reason for a manual review is given, not only the first one
     eligibility = data.eligibility()
+    ineligible = (eligibility.reasons
+                  + account_reasons(pr, data, eligibility))
     approval, problems = approval_of(pr, data)
     problems = veto_reasons(pr.labels, data.reviews()) + problems
 
@@ -518,7 +549,7 @@ def decide(pr: PullRequest, data: PRData, now: datetime) -> Decision:
         approver, approved_at = approval
         approved = (f"approved by {approver} at "
                     f"{approved_at:%Y-%m-%d %H:%M} UTC")
-        overridden = eligibility.reasons + unreported
+        overridden = ineligible + unreported
         if overridden:
             approved += ", overriding"
             details[approved] = overridden
@@ -539,7 +570,7 @@ def decide(pr: PullRequest, data: PRData, now: datetime) -> Decision:
             f"no veto since {approved_at:%Y-%m-%d %H:%M} UTC"],
             eligibility, merge_after, details, approver)
 
-    problems = eligibility.reasons + problems + unreported
+    problems = ineligible + problems + unreported
     if problems or failed or unbuilt:
         return Decision(MANUAL, problems + waiting + builds, eligibility,
                         details=details)
@@ -817,6 +848,15 @@ def git(git_dir: str, *args: str) -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+def release_log_args(base: str, crate: str) -> list[str]:
+    """Return the git arguments to list the commits up to `base` that added
+    releases of `crate` (see LivePRData.release_log)."""
+    crate_dir = f"index/{crate[:2]}/{crate}"
+    return ["log", "--format=%H %s", "--no-renames", "--diff-filter=A", base,
+            "--", f"{crate_dir}/",
+            f":(exclude){crate_dir}/{crate}-{EXTERNAL}.toml"]
+
+
 class LivePRData:
     """PRData from GitHub, cached for the duration of a run."""
 
@@ -833,6 +873,7 @@ class LivePRData:
         self._checks: list[CheckRun] | None = None
         self._suites: list[dict[str, Any]] | None = None
         self._timeline: list[dict[str, Any]] | None = None
+        self._authors: dict[int, tuple[str | None, int | None]] = {}
 
     def suites(self) -> list[dict[str, Any]]:
         if self._suites is None:
@@ -868,6 +909,39 @@ class LivePRData:
     def eligibility(self) -> Eligibility:
         with contextlib.chdir(self.git_dir):
             return evaluate(self.pr.author)
+
+    def release_log(self, crate: str) -> str:
+        """Return the hash and title of the commits in the base branch that
+        added releases of `crate`, latest first, one per line."""
+        return git(self.git_dir, *release_log_args(BASE_REF, crate))
+
+    def merged_by(self, number: int) -> tuple[str | None, int | None]:
+        """Return the merge commit of PR `number`, and the ID of the account
+        that opened it (both None if it was not merged)."""
+        if number not in self._authors:
+            try:
+                pr = self.gh.request("GET", f"/repos/{{repo}}/pulls/{number}")
+            except HTTPError as e:
+                if e.code != 404:
+                    raise
+                pr = {}
+            self._authors[number] = (
+                (pr["merge_commit_sha"], (pr.get("user") or {}).get("id"))
+                if pr.get("merged_at") else (None, None))
+        return self._authors[number]
+
+    def published_before(self, crate: str) -> bool:
+        if self.pr.author_id is None:
+            return False
+        for line in self.release_log(crate).splitlines():
+            commit, _, title = line.partition(" ")
+            match = SQUASHED_RE.search(title)
+            # The commit is compared too, in case the number is of a PR in
+            # another repository
+            if match and (self.merged_by(int(match["pr"]))
+                          == (commit, self.pr.author_id)):
+                return True
+        return False
 
     def reviews(self) -> list[Review]:
         return [Review(login(review), review["author_association"],
@@ -989,6 +1063,11 @@ class CheckoutPRData(LivePRData):
 
     def eligibility(self) -> Eligibility:
         return evaluate(self.pr.author)
+
+    def release_log(self, crate: str) -> str:
+        return subprocess.run(["git", *release_log_args(BASE, crate)],
+                              check=True, capture_output=True,
+                              text=True).stdout.strip()
 
 
 # --- Effects
@@ -1159,7 +1238,8 @@ def pull_request(data: dict[str, Any]) -> PullRequest:
                        author=login(data) or DELETED_AUTHOR,
                        head_sha=data["head"]["sha"], draft=data["draft"],
                        labels=[label["name"] for label in data["labels"]],
-                       created_at=datetime.fromisoformat(data["created_at"]))
+                       created_at=datetime.fromisoformat(data["created_at"]),
+                       author_id=(data.get("user") or {}).get("id"))
 
 
 # Row of the summary: PR number, author, decision, reasons and releases
