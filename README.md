@@ -16,6 +16,16 @@ new releases of existing crates, by their maintainers, keeping the properties
 that only a manual review may change, or withdrawals. It is meant for the
 auto-merge bot, not for a check on every PR, so it has no mirror workflow.
 
+The bot also requires the PR to come from an account that published each crate
+before. Manifests identify maintainers by GitHub login, but the login of a
+renamed or deleted account can be taken by somebody else, so the bot compares
+account IDs, which never change: the one of the PR author must be that of the
+author of the merged PR of some release of the crate, found through the history
+of the base branch. Otherwise (e.g. the first release by a new co-maintainer) a
+maintainer of the index must confirm who it is, and merge the PR by hand or
+with the `auto-merge: approved` label. From then on the account is known for
+that crate. There is no list of accounts to keep.
+
 The bot also requires every release to build (or, for binary and system
 crates, to be fetched) on at least one platform, as builds skipped for missing
 dependencies or unavailable releases still succeed. `gh-build-crate.sh`

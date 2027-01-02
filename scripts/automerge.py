@@ -21,6 +21,10 @@ The checks run on PRs (check-changes.py and the others) still apply: the bot
 requires them to pass. Their results can be trusted because an eligible PR
 does not touch the workflows that run them.
 
+Maintainers are matched here by login, which may be held by another account by
+now. Telling accounts apart needs the GitHub API, so that is left to the bot
+(see Eligibility.by_login).
+
 Dependencies: tomllib (Python >= 3.11), semver (in requirements.txt)
 """
 
@@ -62,6 +66,10 @@ class Eligibility:
     """The releases that are withdrawn, which are not built"""
     externals: list[str] = field(default_factory=list)
     """Crates whose external manifest the PR changes"""
+    by_login: list[str] = field(default_factory=list)
+    """Crates with releases that list the login of the PR author as a
+    maintainer. Logins can be renamed and reused, so the bot also requires
+    the account to be one that published the crate before"""
 
 
 def repository(url: str, archive: bool) -> str:
@@ -123,6 +131,15 @@ def maintainer_reasons(crate: str, source: str, author: str) -> list[str]:
     if author.lower() in (login.lower() for login in logins):
         return []
     return [f"{crate}: {author} is not in maintainers-logins of {source}"]
+
+
+def listed_as_maintainer(crate_dir: str, author: str) -> bool:
+    """Say if the login of `author` is among the maintainers of a crate that
+    has releases in the base branch."""
+    source = authority(crate_dir)
+    return (source is not None
+            and MANIFEST_RE.match(source)["version"] != EXTERNAL
+            and not maintainer_reasons("", source, author))
 
 
 def release_reasons(path: str, crate: str, version: str,
@@ -188,6 +205,7 @@ def evaluate(author: str) -> Eligibility:
     releases = []
     withdrawn = []
     externals = []
+    by_login = []
     reasons = []
     kinds = set()
     added: dict[str, list[tuple[Version, str]]] = {}  # By crate
@@ -223,6 +241,9 @@ def evaluate(author: str) -> Eligibility:
                 reasons.append(f"{path}: only new releases and withdrawals "
                                f"can be merged automatically")
                 continue
+            if (crate not in by_login
+                    and listed_as_maintainer(os.path.dirname(path), author)):
+                by_login.append(crate)
         except ValueError as e:
             reasons.append(f"{crate}: {e}")
             continue
@@ -240,4 +261,5 @@ def evaluate(author: str) -> Eligibility:
                        releases=releases,
                        reasons=reasons,
                        withdrawn=withdrawn,
-                       externals=externals)
+                       externals=externals,
+                       by_login=by_login)
